@@ -14,7 +14,7 @@ begins "Strand: <name>" starts a new strand; the same header row carries the
 year label ("Foundation", "Year 3", "Years 1-2"). Tables headed
 "Sub-strand: <name>" continue the current strand and year. Within a content
 table, the first cell of each body row holds the description text followed by
-its AC9 code on its own line; codes are matched with the regex
+its AC9 code, usually on its own line; codes are matched with the regex
 \\bAC9[A-Z0-9]+\\b. Year levels are taken from the table's year label - the
 document's own placement of each code - not inferred from the code string.
 
@@ -36,9 +36,12 @@ import json
 import re
 import sys
 from pathlib import Path
+from zipfile import BadZipFile
 
 try:
     from docx import Document
+    from docx.opc.exceptions import PackageNotFoundError
+    from lxml.etree import XMLSyntaxError
 except ImportError:  # pragma: no cover
     sys.exit("python-docx is required: pip install python-docx")
 
@@ -112,6 +115,9 @@ def _walk_text(el, seg):
     if el.tag == _W + "noBreakHyphen":
         seg.append("-")
         return
+    if el.tag == _W + "tab":
+        seg.append(" ")
+        return
     if el.tag in (_W + "br", _W + "cr"):
         seg.append("\n")
         return
@@ -146,61 +152,77 @@ def parse_year_label(label):
     Handles hyphen, en dash and em dash; 'Foundation to Year 2' -> F,1,2.
     Returns None if the label is not a year label.
     """
-    label = label.strip()
+    label = clean_text(label)
     if not label:
         return None
     if re.fullmatch(r"Foundation( [Yy]ear)?", label):
         return ["F"]
-    m = re.fullmatch(r"Foundation to Year (\d)", label)
+    m = re.fullmatch(r"Foundation to Year ([1-6])", label)
     if m:
         end = F6_SET.index(m.group(1))
         return F6_SET[: end + 1]
-    m = re.fullmatch(r"Year (\d)", label)
+    m = re.fullmatch(r"Year ([1-6])", label)
     if m:
         return [m.group(1)]
-    m = re.fullmatch(r"Years (\d)\s*[-–—]\s*(\d)", label)
+    m = re.fullmatch(r"Years ([1-6])\s*[-–—]\s*([1-6])", label)
     if m:
         i, j = F6_SET.index(m.group(1)), F6_SET.index(m.group(2))
-        return F6_SET[i : j + 1]
+        return F6_SET[i : j + 1] if i <= j else None
     return None
 
 
 def parse_docx(path, subject, learning_area):
     """Extract content-description records from one curriculum DOCX."""
-    doc = Document(str(path))
+    try:
+        doc = Document(str(path))
+    except (PackageNotFoundError, BadZipFile, XMLSyntaxError, KeyError,
+            ValueError, OSError) as exc:
+        raise ValueError(f"{path}: cannot read DOCX ({exc})") from exc
+
     records = {}
     strand = None
     years = None
-    for table in doc.tables:
-        header_cells = [c.text.strip() for c in table.rows[0].cells]
-        # A 'Strand:' header starts a new strand and carries the year label.
-        strand_cells = [c for c in header_cells if c.startswith("Strand:")]
+    for table_number, table in enumerate(doc.tables, 1):
+        rows = iter(table.rows)
+        header = next(rows, None)
+        if header is None:
+            continue
+        header_cells = [clean_text(cell.text) for cell in header.cells]
+        location = f"{path}: table {table_number}"
+        strand_cells = {c for c in header_cells if c.startswith("Strand:")}
         if strand_cells:
-            strand = strand_cells[0].split(":", 1)[1].strip()
-            year_labels = [y for y in (parse_year_label(c) for c in header_cells) if y]
-            years = year_labels[0] if year_labels else years
+            if len(strand_cells) != 1:
+                raise ValueError(f"{location}: conflicting strand headers")
+            strand = next(iter(strand_cells)).split(":", 1)[1].strip()
+            year_labels = {tuple(y) for c in header_cells if (y := parse_year_label(c))}
+            if not strand or len(year_labels) != 1:
+                raise ValueError(f"{location}: expected a strand and one F–6 year label")
+            years = next(iter(year_labels))
         elif any(c.startswith("Sub-strand:") for c in header_cells):
-            pass  # continues the current strand and year band
+            if strand is None:
+                raise ValueError(f"{location}: sub-strand has no preceding strand")
         else:
             continue  # year-level descriptions, achievement standards, etc.
-        if strand is None or years is None:
-            continue
-        for row in table.rows[1:]:
-            cell = cell_text(row.cells[0])
-            codes = CODE_RE.findall(cell)
+        for row_number, row in enumerate(rows, 2):
+            if not row.cells:
+                continue
+            cell = clean_text(cell_text(row.cells[0]))
+            codes = list(CODE_RE.finditer(cell))
             if not codes:
                 continue
-            assert len(set(codes)) == 1, f"multiple codes in one cell: {codes}"
-            code = codes[0]
-            description = clean_text(cell.split(code)[0])
-            if not description:
-                continue
+            row_location = f"{location}, row {row_number}"
+            if len(codes) != 1:
+                raise ValueError(f"{row_location}: expected exactly one AC9 code")
+            match = codes[0]
+            code = match.group()
+            description = clean_text(cell[:match.start()])
+            if not description or cell[match.end():].strip():
+                raise ValueError(f"{row_location}: {code} must follow a description")
             if code in records:
-                # A code repeated across tables keeps its first description
-                # and accumulates any additional year levels.
-                for y in years:
-                    if y not in records[code]["years"]:
-                        records[code]["years"].append(y)
+                previous = records[code]
+                if (previous["description"], previous["strand"]) != (description, strand):
+                    raise ValueError(f"{row_location}: conflicting records for {code}")
+                previous["years"].extend(y for y in years if y not in previous["years"])
                 continue
             records[code] = {
                 "code": code,
@@ -222,9 +244,12 @@ def parse_all(docx_dir):
     out = []
     for stem, cfg in DOCX_SOURCES.items():
         path = docx_dir / f"{stem}.docx"
-        if not path.exists():
-            sys.exit(f"missing {path} - download it from {cfg['url']}")
-        out.extend(parse_docx(path, cfg["subject"], cfg["learningArea"]))
+        if not path.is_file():
+            raise ValueError(f"missing DOCX file {path} - download it from {cfg['url']}")
+        records = parse_docx(path, cfg["subject"], cfg["learningArea"])
+        if not records:
+            raise ValueError(f"{path}: no content descriptions found")
+        out.extend(records)
     return out
 
 
