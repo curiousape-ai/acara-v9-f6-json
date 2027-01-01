@@ -35,6 +35,7 @@ import argparse
 import json
 import re
 import sys
+from collections import Counter
 from pathlib import Path
 from zipfile import BadZipFile
 
@@ -253,46 +254,112 @@ def parse_all(docx_dir):
     return out
 
 
+SUBJECT_COUNTS = {
+    "English": 189,
+    "Mathematics": 139,
+    "Science": 77,
+    "Health and Physical Education": 59,
+    "HASS F-6": 84,
+    "Digital Technologies": 38,
+    "Design and Technologies": 28,
+}
+RECORD_FIELDS = {"code", "learningArea", "subject", "strand", "year",
+                 "description", "years"}
+
+
+def validate_dataset(records, source):
+    """Validate the published F–6 release and index it by unique code."""
+    if not isinstance(records, list):
+        raise ValueError(f"{source}: expected an array of records")
+    areas = {cfg["subject"]: cfg["learningArea"] for cfg in DOCX_SOURCES.values()}
+    indexed = {}
+    counts = Counter()
+    for position, record in enumerate(records, 1):
+        location = f"{source}: record {position}"
+        if not isinstance(record, dict) or record.keys() != RECORD_FIELDS:
+            raise ValueError(f"{location}: unexpected record fields")
+        code = record["code"]
+        if not isinstance(code, str) or not CODE_RE.fullmatch(code):
+            raise ValueError(f"{location}: invalid AC9 code {code!r}")
+        location = f"{location} ({code})"
+        if code in indexed:
+            raise ValueError(f"{location}: duplicate code")
+        subject = record["subject"]
+        if (not isinstance(subject, str) or subject not in areas
+                or record["learningArea"] != areas[subject]):
+            raise ValueError(f"{location}: invalid subject/learning area pairing")
+        for field in ("strand", "description"):
+            value = record[field]
+            if not isinstance(value, str) or not value.strip():
+                raise ValueError(f"{location}: {field} must be non-empty text")
+        years = record["years"]
+        if not isinstance(years, list) or not years or any(y not in F6_SET for y in years):
+            raise ValueError(f"{location}: invalid F–6 years {years!r}")
+        start = F6_SET.index(years[0])
+        if years != F6_SET[start:start + len(years)]:
+            raise ValueError(f"{location}: years must be contiguous and in F–6 order")
+        if record["year"] != (years[0] if len(years) == 1 else None):
+            raise ValueError(f"{location}: year is inconsistent with years")
+        indexed[code] = record
+        counts[subject] += 1
+    for subject, expected in SUBJECT_COUNTS.items():
+        if counts[subject] != expected:
+            raise ValueError(f"{source}: {subject} has {counts[subject]} records, expected {expected}")
+    return indexed
+
+
 def verify(records, reference_path):
-    """Assert parsed records exactly reproduce the published dataset."""
-    with open(reference_path, encoding="utf-8") as f:
-        ref = json.load(f)
-    assert len(records) == 614, f"expected 614 records, got {len(records)}"
-    assert len(records) == len(ref), f"count mismatch: {len(records)} vs {len(ref)}"
-    got_full = {r["code"]: r for r in records}
-    assert set(got_full) == {r["code"] for r in ref}, "code sets differ"
-    diffs = []
-    for r in ref:
-        g = got_full[r["code"]]
-        for k in ("learningArea", "subject", "strand", "year", "years",
-                  "description"):
-            if g[k] != r[k]:
-                diffs.append((r["code"], k, r[k], g[k]))
-    for code, k, want, got in diffs:
-        print(f"  field diff: {code}.{k}: reference={want!r} parsed={got!r}")
-    assert not diffs, f"{len(diffs)} field difference(s)"
-    print("PASS: 614 records parsed from the official DOCX files exactly "
-          "reproduce the published dataset (all fields, order-independent).")
+    """Check that parsed records exactly reproduce the published dataset."""
+    try:
+        with open(reference_path, encoding="utf-8") as f:
+            reference = json.load(f)
+    except (ValueError, OSError) as exc:
+        raise ValueError(f"{reference_path}: cannot read reference JSON ({exc})") from exc
+
+    expected = validate_dataset(reference, reference_path)
+    parsed = validate_dataset(records, "parsed dataset")
+    missing = sorted(expected.keys() - parsed.keys())
+    extra = sorted(parsed.keys() - expected.keys())
+    if missing or extra:
+        raise ValueError(f"code sets differ: missing {missing}, unexpected {extra}")
+    diffs = [
+        f"{code}.{field}: reference={record[field]!r}, parsed={parsed[code][field]!r}"
+        for code, record in expected.items()
+        for field in sorted(RECORD_FIELDS)
+        if record[field] != parsed[code][field]
+    ]
+    if diffs:
+        raise ValueError("dataset differs from reference:\n  " + "\n  ".join(diffs))
+    print(f"PASS: {len(records)} records exactly reproduce the reference dataset "
+          "(all fields, order-independent).")
     return diffs
 
 
-if __name__ == "__main__":
+def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument("docx_dir", help="directory containing the seven DOCX files")
     ap.add_argument("-o", "--output", help="write records to this JSON file")
     ap.add_argument("--verify", metavar="REFERENCE_JSON",
-                    help="assert output reproduces the published dataset")
-    args = ap.parse_args()
+                    help="check that output reproduces the published dataset")
+    args = ap.parse_args(argv)
 
-    recs = parse_all(args.docx_dir)
-    order = {cfg["subject"]: i for i, cfg in enumerate(DOCX_SOURCES.values())}
-    recs.sort(key=lambda r: (order[r["subject"]], r["code"]))
-    print(f"parsed {len(recs)} content descriptions "
-          f"across {len({r['subject'] for r in recs})} subjects")
-    if args.output:
-        with open(args.output, "w", encoding="utf-8") as f:
-            json.dump(recs, f, indent=1, ensure_ascii=False)
-            f.write("\n")
-        print(f"wrote {args.output}")
-    if args.verify:
-        verify(recs, args.verify)
+    try:
+        records = parse_all(args.docx_dir)
+        validate_dataset(records, "parsed dataset")
+        order = {cfg["subject"]: i for i, cfg in enumerate(DOCX_SOURCES.values())}
+        records.sort(key=lambda r: (order[r["subject"]], r["code"]))
+        print(f"parsed {len(records)} content descriptions "
+              f"across {len({r['subject'] for r in records})} subjects")
+        if args.verify:
+            verify(records, args.verify)
+        if args.output:
+            with open(args.output, "w", encoding="utf-8") as f:
+                json.dump(records, f, indent=1, ensure_ascii=False)
+                f.write("\n")
+            print(f"wrote {args.output}")
+    except (OSError, ValueError) as exc:
+        ap.exit(1, f"error: {exc}\n")
+
+
+if __name__ == "__main__":
+    main()
