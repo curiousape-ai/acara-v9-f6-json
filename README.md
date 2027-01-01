@@ -87,9 +87,17 @@ python scripts/parse_acara_docx.py <docx-dir> -o regenerated.json
 python scripts/parse_acara_docx.py <docx-dir> --verify data/acara-v9-f6-content-descriptions.json
 ```
 
-The `--verify` run asserts that a fresh parse of the official documents
+The `--verify` run checks that a fresh parse of the official documents
 reproduces this repository's dataset exactly (all 614 records, all fields,
 order-independent).
+
+## Running the offline checks
+
+With `python-docx` installed, run `python -m unittest discover -s tests -v`
+from the repository root. The tests use synthetic DOCX fixtures and check the
+tracked JSON for unique codes, valid year bands, correct subject and learning
+area pairings, and the expected count for each subject. They require no
+curriculum downloads.
 
 ## Provenance
 
